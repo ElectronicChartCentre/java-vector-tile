@@ -18,12 +18,18 @@
  ****************************************************************/
 package no.ecc.vectortile;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+
+import com.google.protobuf.ByteString;
+import com.google.protobuf.CodedOutputStream;
 
 import org.locationtech.jts.algorithm.Area;
 import org.locationtech.jts.geom.Coordinate;
@@ -174,7 +180,8 @@ public class VectorTileEncoder {
      *
      * @param layerName a {@link String} with the vector tile layer name.
      * @param attributes a {@link Map} with the vector tile feature attributes.
-     * @param geometry a {@link Geometry} for the vector tile feature.
+     * @param geometry a {@link Geometry} for the vector tile feature. It is encoded
+     *            right away, later changes to it do not affect the tile.
      * @param id a long with the vector tile feature id field.
      */
     public void addFeature(String layerName, Map<String, ?> attributes, Geometry geometry, long id) {
@@ -247,25 +254,34 @@ public class VectorTileEncoder {
 
         Layer layer = layers.get(layerName);
         if (layer == null) {
-            layer = new Layer();
+            layer = new Layer(layerName);
             layers.put(layerName, layer);
         }
 
-        Feature feature = new Feature();
-        feature.geometry = geometry;
-        feature.id = id;
         this.autoincrement = Math.max(this.autoincrement, id + 1);
 
+        CommandList tags = new CommandList(attributes.size() * 2);
         for (Map.Entry<String, ?> e : attributes.entrySet()) {
             // skip attribute without value
             if (e.getValue() == null) {
                 continue;
             }
-            feature.tags.add(layer.key(e.getKey()));
-            feature.tags.add(layer.value(e.getValue()));
+            tags.addInt(layer.key(e.getKey()));
+            tags.addInt(layer.value(e.getValue()));
         }
 
-        layer.features.add(feature);
+        CommandList commands = commands(geometry);
+
+        // Extra step to parse and check validity and try to repair.
+        // The commands are copied only if an override returns another type of list.
+        commands = CommandList.of(validateAndRepairCommands(commands, geometry));
+
+        // skip features with no geometry commands
+        if (commands.isEmpty()) {
+            return;
+        }
+
+        layer.addFeature(id, tags, toGeomType(geometry), commands);
     }
 
     /**
@@ -322,7 +338,7 @@ public class VectorTileEncoder {
     /**
      * Validate and potentially repair the given {@link List} of commands for the
      * given {@link Geometry}. Will return a {@link List} of the validated and/or
-     * repaired commands.
+     * repaired commands. Called once for each feature, when it is added.
      * <p>
      * This can be overridden to change behavior. By returning just the incoming
      * {@link List} of commands instead, the encoding will be faster, but
@@ -386,17 +402,24 @@ public class VectorTileEncoder {
      * @return a byte array with the vector tile
      */
     public byte[] encode() {
-        
-        VectorTile.Tile.Builder tile = VectorTile.Tile.newBuilder();
+        try {
+            return encodeLayers();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
 
-        for (Map.Entry<String, Layer> e : layers.entrySet()) {
-            String layerName = e.getKey();
-            Layer layer = e.getValue();
+    private byte[] encodeLayers() throws IOException {
 
+        ByteString.Output tileBytes = ByteString.newOutput();
+        CodedOutputStream tileOut = CodedOutputStream.newInstance(tileBytes);
+
+        for (Layer layer : layers.values()) {
+
+            // everything but the name and the features, which are already encoded
             VectorTile.Tile.Layer.Builder tileLayer = VectorTile.Tile.Layer.newBuilder();
             
             tileLayer.setVersion(2);
-            tileLayer.setName(layerName);
 
             tileLayer.addAllKeys(layer.keys());
 
@@ -426,41 +449,14 @@ public class VectorTileEncoder {
 
             tileLayer.setExtent(extent);
 
-            for (Feature feature : layer.features) {
-
-                Geometry geometry = feature.geometry;
-
-                VectorTile.Tile.Feature.Builder featureBuilder = VectorTile.Tile.Feature.newBuilder();
-
-                featureBuilder.addAllTags(feature.tags);
-                if (feature.id >= 0) {
-                    featureBuilder.setId(feature.id);
-                }
-                
-                GeomType geomType = toGeomType(geometry);
-                CommandList commands = commands(geometry);
-
-                // Extra step to parse and check validity and try to repair.
-                commands = CommandList.of(validateAndRepairCommands(commands, geometry));
-
-                // skip features with no geometry commands
-                if (commands.isEmpty()) {
-                    continue;
-                }
-                
-                featureBuilder.setType(geomType);
-                for (int i = 0; i < commands.size(); i++) {
-                    featureBuilder.addGeometry(commands.getInt(i));
-                }
-
-                tileLayer.addFeatures(featureBuilder.build());
-            }
-
-            tile.addLayers(tileLayer.build());
+            // partial, because the required name is not in this message
+            ByteString encoded = layer.nameAndFeatures().concat(tileLayer.buildPartial().toByteString());
+            tileOut.writeBytes(VectorTile.Tile.LAYERS_FIELD_NUMBER, encoded);
 
         }
 
-        return tile.build().toByteArray();
+        tileOut.flush();
+        return tileBytes.toByteString().toByteArray();
     }
 
     private static final boolean isValid(Geometry geometry) {
@@ -668,10 +664,23 @@ public class VectorTileEncoder {
 
     private static final class Layer {
 
-        final List<Feature> features = new ArrayList<VectorTileEncoder.Feature>();
+        private final ByteString.Output layerBytes = ByteString.newOutput();
+        private final CodedOutputStream layerOut = CodedOutputStream.newInstance(layerBytes);
+
+        // the feature being written, reused for all the features of the layer
+        private final ByteArrayOutputStream featureBytes = new ByteArrayOutputStream();
+        private final CodedOutputStream featureOut = CodedOutputStream.newInstance(featureBytes);
 
         private final Map<String, Integer> keys = new LinkedHashMap<String, Integer>();
         private final Map<Object, Integer> values = new LinkedHashMap<Object, Integer>();
+
+        Layer(String name) {
+            try {
+                layerOut.writeString(VectorTile.Tile.Layer.NAME_FIELD_NUMBER, name);
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
 
         public Integer key(String key) {
             Integer i = keys.get(key);
@@ -698,12 +707,32 @@ public class VectorTileEncoder {
         public List<Object> values() {
             return Collections.unmodifiableList(new ArrayList<Object>(values.keySet()));
         }
-    }
 
-    private static final class Feature {
-        long id;
-        Geometry geometry;
-        final List<Integer> tags = new ArrayList<Integer>();
+        public ByteString nameAndFeatures() throws IOException {
+            layerOut.flush();
+            return layerBytes.toByteString();
+        }
 
+        /**
+         * Encodes the feature right away, so that its geometry does not have to be
+         * kept until the tile is complete. Writing the fields one by one is faster
+         * than building a protobuf message for each feature.
+         */
+        public void addFeature(long id, CommandList tags, GeomType geomType, CommandList geometry) {
+            try {
+                if (id >= 0) {
+                    featureOut.writeUInt64(VectorTile.Tile.Feature.ID_FIELD_NUMBER, id);
+                }
+                tags.writePackedField(featureOut, VectorTile.Tile.Feature.TAGS_FIELD_NUMBER);
+                featureOut.writeEnum(VectorTile.Tile.Feature.TYPE_FIELD_NUMBER, geomType.getNumber());
+                geometry.writePackedField(featureOut, VectorTile.Tile.Feature.GEOMETRY_FIELD_NUMBER);
+                featureOut.flush();
+
+                layerOut.writeByteArray(VectorTile.Tile.Layer.FEATURES_FIELD_NUMBER, featureBytes.toByteArray());
+                featureBytes.reset();
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
+        }
     }
 }

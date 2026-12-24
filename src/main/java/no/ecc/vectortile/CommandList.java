@@ -18,16 +18,22 @@
  ****************************************************************/
 package no.ecc.vectortile;
 
+import java.io.IOException;
 import java.util.AbstractList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.RandomAccess;
+
+import com.google.protobuf.CodedOutputStream;
+import com.google.protobuf.WireFormat;
 
 /**
  * The commands that draw a geometry, in pixels, encoded as the vector tile
  * specification wants them. They are stored in an int array, and boxed only when
  * used as a {@link List}. The list methods do not know about the drawing, so do
  * not go on drawing after changing the list with them.
+ * <p>
+ * Also used for the tags of a feature, which are written in the same way.
  */
 final class CommandList extends AbstractList<Integer> implements RandomAccess {
 
@@ -63,11 +69,6 @@ final class CommandList extends AbstractList<Integer> implements RandomAccess {
     void addInt(int value) {
         ensureCapacity(size + 1);
         values[size++] = value;
-    }
-
-    int getInt(int index) {
-        checkIndex(index, size);
-        return values[index];
     }
 
     /**
@@ -114,9 +115,29 @@ final class CommandList extends AbstractList<Integer> implements RandomAccess {
         return x == otherX && y == otherY;
     }
 
+    /**
+     * Writes the list as a packed protobuf field, or nothing if it is empty.
+     */
+    void writePackedField(CodedOutputStream out, int field) throws IOException {
+        if (size == 0) {
+            return;
+        }
+        int length = 0;
+        for (int i = 0; i < size; i++) {
+            length += CodedOutputStream.computeUInt32SizeNoTag(values[i]);
+        }
+
+        out.writeTag(field, WireFormat.WIRETYPE_LENGTH_DELIMITED);
+        out.writeUInt32NoTag(length);
+        for (int i = 0; i < size; i++) {
+            out.writeUInt32NoTag(values[i]);
+        }
+    }
+
     @Override
     public Integer get(int index) {
-        return getInt(index);
+        checkIndex(index, size);
+        return values[index];
     }
 
     @Override

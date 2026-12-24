@@ -27,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -688,6 +689,82 @@ public class VectorTileEncoderTest extends TestCase {
             assertTrue(features.get(0).getGeometry().isValid());
             assertFalse(features.get(0).getGeometry().isEmpty());
         }
+    }
+
+    public void testSameBytesAsProtobuf() throws IOException, ParseException {
+        WKTReader wktReader = new WKTReader(gf);
+        VectorTileEncoder vtm = new VectorTileEncoder(4096, 8, false);
+
+        Map<String, Object> attributes = new LinkedHashMap<String, Object>();
+        attributes.put("key1", "value1");
+        attributes.put("key2", Integer.valueOf(-5));
+        attributes.put("key3", null);
+
+        vtm.addFeature("points", attributes, wktReader.read("MULTIPOINT (1 2, 5 2)"), 0);
+        vtm.addFeature("points", Collections.<String, Object>emptyMap(), wktReader.read("POINT (3 6)"), Long.MAX_VALUE - 1);
+        vtm.addFeature("lines", attributes, wktReader.read("LINESTRING (0 0, 300 0, 300 4000)"), -1);
+
+        byte[] encoded = vtm.encode();
+        VectorTile.Tile tile = VectorTile.Tile.parseFrom(encoded);
+        assertTrue(Arrays.equals(tile.toByteArray(), encoded));
+
+        assertEquals(2, tile.getLayersCount());
+        VectorTile.Tile.Layer points = tile.getLayers(0);
+        assertEquals("points", points.getName());
+        assertEquals(2, points.getVersion());
+        assertEquals(4096, points.getExtent());
+        assertEquals(Arrays.asList("key1", "key2"), points.getKeysList());
+        assertEquals(2, points.getValuesCount());
+        assertEquals("value1", points.getValues(0).getStringValue());
+        assertEquals(-5, points.getValues(1).getSintValue());
+
+        assertEquals(2, points.getFeaturesCount());
+        VectorTile.Tile.Feature multiPoint = points.getFeatures(0);
+        assertTrue(multiPoint.hasId());
+        assertEquals(0, multiPoint.getId());
+        assertEquals(VectorTile.Tile.GeomType.POINT, multiPoint.getType());
+        assertEquals(Arrays.asList(0, 0, 1, 1), multiPoint.getTagsList());
+        assertEquals(Arrays.asList(17, 2, 4, 8, 0), multiPoint.getGeometryList());
+        VectorTile.Tile.Feature point = points.getFeatures(1);
+        assertEquals(Long.MAX_VALUE - 1, point.getId());
+        assertEquals(0, point.getTagsCount());
+        assertEquals(Arrays.asList(9, 6, 12), point.getGeometryList());
+
+        VectorTile.Tile.Layer lines = tile.getLayers(1);
+        assertEquals("lines", lines.getName());
+        assertEquals(1, lines.getFeaturesCount());
+        assertFalse(lines.getFeatures(0).hasId());
+        assertEquals(VectorTile.Tile.GeomType.LINESTRING, lines.getFeatures(0).getType());
+        assertEquals(Arrays.asList(9, 0, 0, 18, 600, 0, 0, 8000), lines.getFeatures(0).getGeometryList());
+    }
+
+    public void testAddFeatureAfterEncode() throws IOException {
+        Map<String, String> attributes = Collections.singletonMap("key1", "value1");
+        Geometry first = gf.createPoint(new Coordinate(3, 6));
+        Geometry second = gf.createPoint(new Coordinate(5, 7));
+
+        VectorTileEncoder vtm = new VectorTileEncoder(256);
+        vtm.addFeature("DEPCNT", attributes, first);
+        assertEquals(1, encodeDecodeFeatures(vtm).size());
+
+        vtm.addFeature("DEPCNT", attributes, second);
+        List<Feature> features = encodeDecodeFeatures(vtm);
+        assertEquals(2, features.size());
+        assertEquals(first, features.get(0).getGeometry());
+        assertEquals(second, features.get(1).getGeometry());
+    }
+
+    public void testGeometryModifiedAfterAddFeature() throws IOException {
+        Map<String, String> attributes = Collections.singletonMap("key1", "value1");
+        Coordinate coordinate = new Coordinate(3, 6);
+
+        VectorTileEncoder vtm = new VectorTileEncoder(256);
+        vtm.addFeature("DEPCNT", attributes, gf.createPoint(coordinate));
+        coordinate.setX(50);
+
+        List<Feature> features = encodeDecodeFeatures(vtm);
+        assertEquals(1, features.size());
+        assertEquals(gf.createPoint(new Coordinate(3, 6)), features.get(0).getGeometry());
     }
 
     /**
