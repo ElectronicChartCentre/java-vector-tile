@@ -27,6 +27,7 @@ import java.util.Map;
 
 import org.locationtech.jts.algorithm.Area;
 import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.CoordinateSequence;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryCollection;
@@ -40,6 +41,7 @@ import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.Polygon;
 import org.locationtech.jts.geom.PrecisionModel;
 import org.locationtech.jts.geom.TopologyException;
+import org.locationtech.jts.geom.impl.CoordinateArraySequence;
 import org.locationtech.jts.geom.prep.PreparedGeometry;
 import org.locationtech.jts.geom.prep.PreparedGeometryFactory;
 import org.locationtech.jts.geom.util.AffineTransformation;
@@ -373,8 +375,6 @@ public class VectorTileEncoder {
                     Collections.emptyList();
                 }
                 geomType = toGeomType(geometry);
-                x = 0;
-                y = 0;
                 return commands(geometry);
             }
         }
@@ -438,12 +438,10 @@ public class VectorTileEncoder {
                 }
                 
                 GeomType geomType = toGeomType(geometry);
-                x = 0;
-                y = 0;
-                List<Integer> commands = commands(geometry);
+                CommandList commands = commands(geometry);
 
                 // Extra step to parse and check validity and try to repair.
-                commands = validateAndRepairCommands(commands, geometry);
+                commands = CommandList.of(validateAndRepairCommands(commands, geometry));
 
                 // skip features with no geometry commands
                 if (commands.isEmpty()) {
@@ -451,7 +449,9 @@ public class VectorTileEncoder {
                 }
                 
                 featureBuilder.setType(geomType);
-                featureBuilder.addAllGeometry(commands);
+                for (int i = 0; i < commands.size(); i++) {
+                    featureBuilder.addGeometry(commands.getInt(i));
+                }
 
                 tileLayer.addFeatures(featureBuilder.build());
             }
@@ -497,54 +497,62 @@ public class VectorTileEncoder {
         return (geometry instanceof Polygon) || (geometry instanceof LinearRing);
     }
 
-    List<Integer> commands(Geometry geometry) {
+    CommandList commands(Geometry geometry) {
         
+        // enough for a single path, grows if the geometry has more parts or rings
+        CommandList commands = new CommandList(geometry.getNumPoints() * 2 + 3);
+
         if (geometry instanceof MultiLineString) {
-            return commands((MultiLineString) geometry);
+            addCommands(commands, (MultiLineString) geometry);
+        } else if (geometry instanceof Polygon) {
+            addCommands(commands, (Polygon) geometry);
+        } else if (geometry instanceof MultiPolygon) {
+            addCommands(commands, (MultiPolygon) geometry);
+        } else if (geometry instanceof LineString) {
+            CoordinateSequence cs = ((LineString) geometry).getCoordinateSequence();
+            if (shouldClosePath(geometry)) {
+                addRing(commands, cs, false);
+            } else {
+                addLine(commands, cs);
+            }
+        } else if (geometry instanceof MultiPoint) {
+            addPoints(commands, geometry.getCoordinates());
+        } else {
+            addLine(commands, new CoordinateArraySequence(geometry.getCoordinates()));
         }
-        if (geometry instanceof Polygon) {
-            return commands((Polygon) geometry);
-        }
-        if (geometry instanceof MultiPolygon) {
-            return commands((MultiPolygon) geometry);
-        }        
-        
-        return commands(geometry.getCoordinates(), shouldClosePath(geometry), geometry instanceof MultiPoint);
+
+        return commands;
     }
     
-    List<Integer> commands(MultiLineString mls) {
-        List<Integer> commands = new ArrayList<Integer>();
+    private void addCommands(CommandList commands, MultiLineString mls) {
         for (int i = 0; i < mls.getNumGeometries(); i++) {
-            final int oldX = x;
-            final int oldY = y;
-            final List<Integer> geomCommands =
-                    commands(mls.getGeometryN(i).getCoordinates(), false);
-            if (geomCommands.size() > 3) {
-                // if the geometry consists of all identical points (after Math.round()) commands
-                // returns a single move_to command, which is not valid according to the vector tile
-                // specifications.
-                // (https://github.com/mapbox/vector-tile-spec/tree/master/2.1#4343-linestring-geometry-type)
-                commands.addAll(geomCommands);
-            } else {
-                // reset x and y to the previous value
-                x = oldX;
-                y = oldY;
+            CoordinateSequence line = ((LineString) mls.getGeometryN(i)).getCoordinateSequence();
+            // a line with all identical points (after Math.round()) would be a single move_to
+            // command, which is not valid according to the vector tile specifications.
+            // (https://github.com/mapbox/vector-tile-spec/tree/master/2.1#4343-linestring-geometry-type)
+            if (!isSinglePixel(line)) {
+                addLine(commands, line);
             }
         }
-        return commands;
+    }
+
+    private boolean isSinglePixel(CoordinateSequence cs) {
+        for (int i = 1; i < cs.size(); i++) {
+            if (toPixel(cs.getX(i)) != toPixel(cs.getX(0)) || toPixel(cs.getY(i)) != toPixel(cs.getY(0))) {
+                return false;
+            }
+        }
+        return true;
     }
     
-    List<Integer> commands(MultiPolygon mp) {
-        List<Integer> commands = new ArrayList<Integer>();
+    private void addCommands(CommandList commands, MultiPolygon mp) {
         for (int i = 0; i < mp.getNumGeometries(); i++) {
             Polygon polygon = (Polygon) mp.getGeometryN(i);
-            commands.addAll(commands(polygon));
+            addCommands(commands, polygon);
         }
-        return commands;
     }
     
-    List<Integer> commands(Polygon polygon) {
-        List<Integer> commands = new ArrayList<Integer>();
+    private void addCommands(CommandList commands, Polygon polygon) {
 
         // According to the vector tile specification, the exterior ring of a polygon
         // must be in clockwise order, while the interior ring in counter-clockwise order.
@@ -554,24 +562,14 @@ public class VectorTileEncoder {
         // Therefore, we must reverse the coordinates.
         // So, the code below will make sure that exterior ring is in counter-clockwise order
         // and interior ring in clockwise order.
-        LineString exteriorRing = polygon.getExteriorRing();
-        if (Area.ofRingSigned(exteriorRing.getCoordinates()) > 0) {
-            exteriorRing = exteriorRing.reverse();
-        }
-        commands.addAll(commands(exteriorRing.getCoordinates(), true));
+        CoordinateSequence exteriorRing = polygon.getExteriorRing().getCoordinateSequence();
+        addRing(commands, exteriorRing, Area.ofRingSigned(exteriorRing) > 0);
 
         for (int i = 0; i < polygon.getNumInteriorRing(); i++) {
-            LineString interiorRing = polygon.getInteriorRingN(i);
-            if (Area.ofRingSigned(interiorRing.getCoordinates()) < 0) {
-                interiorRing = interiorRing.reverse();
-            }
-            commands.addAll(commands(interiorRing.getCoordinates(), true));
+            CoordinateSequence interiorRing = polygon.getInteriorRingN(i).getCoordinateSequence();
+            addRing(commands, interiorRing, Area.ofRingSigned(interiorRing) < 0);
         }
-        return commands;
     }
-
-    private int x = 0;
-    private int y = 0;
 
     /**
      * // // // Ex.: MoveTo(3, 6), LineTo(8, 12), LineTo(20, 34), ClosePath //
@@ -587,77 +585,76 @@ public class VectorTileEncoder {
      * @param cs
      * @return
      */
-    List<Integer> commands(Coordinate[] cs, boolean closePathAtEnd) {
+    CommandList commands(Coordinate[] cs, boolean closePathAtEnd) {
         return commands(cs, closePathAtEnd, false);
     }
 
-    List<Integer> commands(Coordinate[] cs, boolean closePathAtEnd, boolean multiPoint) {
+    CommandList commands(Coordinate[] cs, boolean closePathAtEnd, boolean multiPoint) {
+        CommandList commands = new CommandList(cs.length * 2 + 3);
+        if (multiPoint) {
+            addPoints(commands, cs);
+        } else if (closePathAtEnd) {
+            addRing(commands, new CoordinateArraySequence(cs), false);
+        } else {
+            addLine(commands, new CoordinateArraySequence(cs));
+        }
+        return commands;
+    }
 
+    private void addPoints(CommandList commands, Coordinate[] cs) {
         if (cs.length == 0) {
-            return Collections.emptyList();
+            return;
         }
 
-        List<Integer> r = new ArrayList<Integer>();
-
-        int lineToIndex = 0;
-        int lineToLength = 0;
-
-        double scale = autoScale ? (extent / 256.0) : 1.0;
-
+        commands.addInt(commandAndLength(Command.MoveTo, cs.length));
         for (int i = 0; i < cs.length; i++) {
-            Coordinate c = cs[i];
-
-            if (i == 0) {
-                r.add(commandAndLength(Command.MoveTo, multiPoint ? cs.length : 1));
-            }
-
-            int _x = (int) Math.round(c.x * scale);
-            int _y = (int) Math.round(c.y * scale);
-
+            int x = toPixel(cs[i].x);
+            int y = toPixel(cs[i].y);
             // prevent point equal to the previous
-            if (i > 0 && _x == x && _y == y) {
-                lineToLength--;
-                continue;
-            }
-
-            // prevent double closing
-            if (closePathAtEnd && cs.length > 1 && i == (cs.length - 1) && cs[0].equals(c)) {
-                lineToLength--;
-                continue;
-            }
-
-            // delta, then zigzag
-            r.add(zigZagEncode(_x - x));
-            r.add(zigZagEncode(_y - y));
-
-            x = _x;
-            y = _y;
-
-            if (i == 0 && cs.length > 1 && !multiPoint) {
-                // can length be too long?
-                lineToIndex = r.size();
-                lineToLength = cs.length - 1;
-                r.add(commandAndLength(Command.LineTo, lineToLength));
-            }
-
-        }
-
-        // update LineTo length
-        if (lineToIndex > 0) {
-            if (lineToLength == 0) {
-                // remove empty LineTo
-                r.remove(lineToIndex);
-            } else {
-                // update LineTo with new length
-                r.set(lineToIndex, commandAndLength(Command.LineTo, lineToLength));
+            if (i == 0 || !commands.isAt(x, y)) {
+                commands.addPoint(x, y);
             }
         }
+    }
 
-        if (closePathAtEnd) {
-            r.add(commandAndLength(Command.ClosePath, 1));
+    private void addLine(CommandList commands, CoordinateSequence cs) {
+        if (cs.size() == 0) {
+            return;
         }
 
-        return r;
+        commands.moveTo(toPixel(cs.getX(0)), toPixel(cs.getY(0)));
+        for (int i = 1; i < cs.size(); i++) {
+            commands.lineTo(toPixel(cs.getX(i)), toPixel(cs.getY(i)));
+        }
+    }
+
+    /**
+     * @param reverse true to go from the last coordinate to the first
+     */
+    private void addRing(CommandList commands, CoordinateSequence cs, boolean reverse) {
+        if (cs.size() == 0) {
+            return;
+        }
+
+        int last = cs.size() - 1;
+        int start = reverse ? last : 0;
+        int step = reverse ? -1 : 1;
+
+        // prevent double closing
+        boolean closed = cs.getX(0) == cs.getX(last) && cs.getY(0) == cs.getY(last);
+        int count = closed ? last : cs.size();
+
+        commands.moveTo(toPixel(cs.getX(start)), toPixel(cs.getY(start)));
+        for (int i = 1; i < count; i++) {
+            int index = start + i * step;
+            commands.lineTo(toPixel(cs.getX(index)), toPixel(cs.getY(index)));
+        }
+        commands.closePath();
+    }
+
+    private int toPixel(double ordinate) {
+        double scale = autoScale ? (extent / 256.0) : 1.0;
+        return (int) Math.round(ordinate * scale);
     }
 
     static int commandAndLength(int command, int repeat) {

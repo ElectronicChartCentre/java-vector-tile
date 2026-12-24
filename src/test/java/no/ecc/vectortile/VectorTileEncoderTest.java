@@ -41,6 +41,7 @@ import org.locationtech.jts.geom.MultiLineString;
 import org.locationtech.jts.geom.MultiPolygon;
 import org.locationtech.jts.geom.Point;
 import org.locationtech.jts.geom.Polygon;
+import org.locationtech.jts.geom.impl.PackedCoordinateSequenceFactory;
 import org.locationtech.jts.io.ParseException;
 import org.locationtech.jts.io.WKTReader;
 
@@ -687,6 +688,73 @@ public class VectorTileEncoderTest extends TestCase {
             assertTrue(features.get(0).getGeometry().isValid());
             assertFalse(features.get(0).getGeometry().isEmpty());
         }
+    }
+
+    /**
+     * Rings are written in the same direction whatever their orientation, also when
+     * the coordinates are not stored as an array of {@link Coordinate}.
+     */
+    public void testPackedCoordinates() throws ParseException {
+        String wkt = "POLYGON ((0 0, 90 0, 90 90, 0 90, 0 0), (20 20, 40 20, 40 40, 20 20))";
+        Geometry polygon = new WKTReader(gf).read(wkt);
+        Geometry packed = new WKTReader(new GeometryFactory(PackedCoordinateSequenceFactory.DOUBLE_FACTORY)).read(wkt);
+
+        List<Integer> expected = Arrays.asList(9, 0, 0, 26, 180, 0, 0, 180, 179, 0, 15, //
+                9, 40, 139, 18, 40, 40, 0, 39, 15);
+        assertEquals(expected, new VectorTileEncoder(256).commands(polygon));
+        assertEquals(expected, new VectorTileEncoder(256).commands(packed));
+        assertEquals(expected, new VectorTileEncoder(256).commands(packed.reverse()));
+    }
+
+    /**
+     * An overridden validateAndRepairCommands can modify the commands it is given.
+     */
+    public void testModifyCommands() throws IOException {
+        VectorTileEncoder vtm = new VectorTileEncoder(256) {
+            @Override
+            protected List<Integer> validateAndRepairCommands(List<Integer> commands, Geometry geometry) {
+                // from 9 6 12 18 10 12 24 44, drop the last point and move the second one
+                commands.remove(7);
+                commands.remove(6);
+                commands.set(3, commandAndLength(Command.LineTo, 1));
+                commands.remove(5);
+                commands.add(4, zigZagEncode(1));
+                commands.set(5, zigZagEncode(2));
+                return commands;
+            }
+        };
+        Geometry line = gf.createLineString(
+                new Coordinate[] { new Coordinate(3, 6), new Coordinate(8, 12), new Coordinate(20, 34) });
+        vtm.addFeature("DEPCNT", Collections.<String, Object>emptyMap(), line);
+
+        List<Feature> features = encodeDecodeFeatures(vtm);
+        assertEquals(1, features.size());
+        assertEquals(gf.createLineString(new Coordinate[] { new Coordinate(3, 6), new Coordinate(4, 8) }),
+                features.get(0).getGeometry());
+    }
+
+    /**
+     * An overridden validateAndRepairCommands can return any list, an empty one
+     * skips the feature.
+     */
+    public void testReplaceCommands() throws IOException {
+        VectorTileEncoder vtm = new VectorTileEncoder(256) {
+            @Override
+            protected List<Integer> validateAndRepairCommands(List<Integer> commands, Geometry geometry) {
+                if (geometry instanceof LineString) {
+                    return Collections.emptyList();
+                }
+                return Arrays.asList(commandAndLength(Command.MoveTo, 1), zigZagEncode(7), zigZagEncode(8));
+            }
+        };
+        Map<String, String> attributes = Collections.singletonMap("key1", "value1");
+        vtm.addFeature("DEPCNT", attributes,
+                gf.createLineString(new Coordinate[] { new Coordinate(3, 6), new Coordinate(8, 12) }));
+        vtm.addFeature("DEPCNT", attributes, gf.createPoint(new Coordinate(3, 6)));
+
+        List<Feature> features = encodeDecodeFeatures(vtm);
+        assertEquals(1, features.size());
+        assertEquals(gf.createPoint(new Coordinate(7, 8)), features.get(0).getGeometry());
     }
 
     private List<Feature> encodeDecodeFeatures(VectorTileEncoder vtm) throws IOException {
