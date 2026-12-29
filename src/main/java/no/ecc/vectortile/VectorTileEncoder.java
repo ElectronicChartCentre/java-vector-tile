@@ -602,7 +602,8 @@ public class VectorTileEncoder {
             return;
         }
 
-        commands.addInt(commandAndLength(Command.MoveTo, cs.length));
+        int moveToIndex = commands.size();
+        commands.addInt(commandAndLength(Command.MoveTo, 0));
         for (int i = 0; i < cs.length; i++) {
             int x = toPixel(cs[i].x);
             int y = toPixel(cs[i].y);
@@ -611,6 +612,8 @@ public class VectorTileEncoder {
                 commands.addPoint(x, y);
             }
         }
+        int count = (commands.size() - moveToIndex - 1) / 2;
+        commands.set(moveToIndex, commandAndLength(Command.MoveTo, count));
     }
 
     private void addLine(CommandList commands, CoordinateSequence cs) {
