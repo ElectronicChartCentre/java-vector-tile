@@ -227,6 +227,16 @@ public class VectorTileEncoderTest extends TestCase {
 
     }
 
+    public void testMultiPointWithPointsRoundingToSamePixel() throws IOException {
+        VectorTileEncoder encoder = new VectorTileEncoder(256);
+        Coordinate[] points = { new Coordinate(5, 7), new Coordinate(5.1, 7.1), new Coordinate(3, 2) };
+        encoder.addFeature("points", Collections.emptyMap(), gf.createMultiPointFromCoords(points));
+
+        VectorTile.Tile tile = VectorTile.Tile.parseFrom(encoder.encode());
+        List<Integer> commands = tile.getLayers(0).getFeatures(0).getGeometryList();
+        assertEquals(Arrays.asList(17, 10, 14, 3, 9), commands);
+    }
+
     public void testCCWPolygon() {
 
         // Exterior ring in counter-clockwise order.
